@@ -67,6 +67,42 @@ class Mamba2(nn.Module):
             eps=config.layer_norm_epsilon
         )
 
+    def prepare_inputs(self, hidden_states: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+        """Return gate, x, B, C, raw_dt after projection and causal convolution."""
+        batch_size, seq_len, _ = hidden_states.shape
+        inner_size = self.config.inner_size
+        conv_dim = self.config.conv_dim
+        n_groups = self.config.n_groups
+        ssm_state_size = self.config.ssm_state_size
+        mamba_num_heads = self.config.mamba_num_heads
+        mamba_head_dim = self.config.mamba_head_dim
+
+
+        projection= self.in_proj(hidden_states)
+        gate, xBC, raw_dt = Tensor.split(
+            projection,
+            [inner_size, conv_dim, mamba_num_heads],
+            dim = -1
+        )
+
+        convolved = self.conv1d(xBC.transpose(1,2))
+        convolved = convolved[:,:,:seq_len]
+        convolved = nn.functional.silu(convolved).transpose(1,2)
+
+        B_inner_size = n_groups * ssm_state_size
+        x, B, C = Tensor.split(
+            convolved,
+            [inner_size, B_inner_size, B_inner_size],
+            dim=-1
+        )
+        x = x.reshape(batch_size, seq_len, mamba_num_heads, mamba_head_dim)
+        B = B.reshape(batch_size, seq_len, n_groups, ssm_state_size)
+        C = C.reshape(batch_size, seq_len, n_groups, ssm_state_size)
+
+        return gate, x, B, C, raw_dt
+
+
+
     def forward(self, hidden_states: Tensor) -> Tensor:
         """[batch, length, hidden] -> same shape; initially no cache."""
         raise NotImplementedError("Exercises 03–06: implement the Mamba data flow")
