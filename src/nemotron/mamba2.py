@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import torch
 from torch import Tensor, float32, nn
+from torch._numpy import dtype
 
 from .config import MambaConfig
 
@@ -102,6 +103,56 @@ class Mamba2(nn.Module):
         return gate, x, B, C, raw_dt
 
 
+
+    def ssm_scan(
+        self,
+        x: Tensor,
+        B: Tensor,
+        C: Tensor,
+        raw_dt: Tensor,
+        initial_state: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor]:
+        """Return per-head SSM outputs and the final FP32 memory state."""
+        batch_size, seq_len, num_heads, head_dim = x.shape
+        _ ,_, n_groups, state_size = B.shape
+        original_dtype = x.dtype
+        if initial_state is None:
+            initial_state = torch.zeros(
+                (batch_size, num_heads, head_dim, state_size),
+                device=x.device,
+                dtype=torch.float32
+            )
+        else:
+            initial_state = initial_state.to(torch.float32)
+
+        x = x.to(dtype=torch.float32)
+        B = B.to(dtype=torch.float32)
+        C = C.to(dtype=torch.float32)
+        raw_dt = raw_dt.to(dtype=torch.float32)
+
+        dt = nn.functional.softplus(raw_dt + self.dt_bias.to(dtype=torch.float32))
+        A = -torch.exp(self.A_log.to(dtype=torch.float32)) # per head
+
+        repeat = num_heads // n_groups
+        B = B.repeat_interleave(repeat, dim=2)
+        C = C.repeat_interleave(repeat, dim=2)
+        D = self.D.to(dtype=torch.float32)
+
+        state = initial_state
+        collected = []
+
+        for t in range(seq_len):
+            decay = torch.exp(dt[:,t,:] * A)
+            x_t = x[:,t,:,:,None]
+            state = (decay[:,:,None,None] * state) + (dt[:,t,:, None, None] * x_t * B[:,t,:,None,:])
+
+            state_sum = torch.sum(C[:,t,:,None] * state, dim=-1) + D[:,None] * x_t.squeeze(-1)
+            collected.append(state_sum)
+
+        outputs = torch.stack(collected, dim=1)
+        outputs = outputs.to(dtype=original_dtype)
+
+        return outputs, state
 
     def forward(self, hidden_states: Tensor) -> Tensor:
         """[batch, length, hidden] -> same shape; initially no cache."""
