@@ -1,9 +1,8 @@
-"""Learner-owned Mamba-2 implementation. Fill only the current exercise."""
+"""Pure PyTorch Mamba-2 with sequential recurrence and cached decoding."""
 
 from dataclasses import dataclass
 import torch
-from torch import Tensor, float32, nn
-from torch._numpy import dtype
+from torch import Tensor, nn
 
 from .config import MambaConfig
 
@@ -24,8 +23,11 @@ class GatedRMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, hidden_states: Tensor, gate: Tensor) -> Tensor:
-        """Groupwise normalization of the gated input; implemented later."""
-        raise NotImplementedError("Exercise 06: grouped gated RMS normalization")
+        original_dtype = hidden_states.dtype
+        gated = hidden_states.float() * nn.functional.silu(gate.float())
+        grouped = gated.reshape(*gated.shape[:-1], -1, self.group_size)
+        normalized = grouped * torch.rsqrt(grouped.square().mean(-1, keepdim=True) + self.eps)
+        return (normalized.reshape_as(gated) * self.weight.float()).to(original_dtype)
 
 
 class Mamba2(nn.Module):
@@ -155,9 +157,43 @@ class Mamba2(nn.Module):
         return outputs, state
 
     def forward(self, hidden_states: Tensor) -> Tensor:
-        """[batch, length, hidden] -> same shape; initially no cache."""
-        raise NotImplementedError("Exercises 03–06: implement the Mamba data flow")
+        gate, values, write, read, raw_dt = self.prepare_inputs(hidden_states)
+        output, _ = self.ssm_scan(values, write, read, raw_dt)
+        return self.out_proj(self.norm(output.flatten(2), gate))
+
+    def forward_cached(
+        self, hidden_states: Tensor, state: MambaState | None = None,
+    ) -> tuple[Tensor, MambaState]:
+        batch_size, seq_len, _ = hidden_states.shape
+        config = self.config
+        gate, packed, raw_dt = self.in_proj(hidden_states).split(
+            [config.inner_size, config.conv_dim, config.mamba_num_heads], dim=-1,
+        )
+        packed = packed.transpose(1, 2)
+        if state is None:
+            history = nn.functional.pad(packed, (config.conv_kernel - 1, 0))
+        else:
+            previous = state.conv[..., -(config.conv_kernel - 1):] if config.conv_kernel > 1 else state.conv[..., :0]
+            history = torch.cat((previous, packed), dim=-1)
+        convolved = nn.functional.conv1d(
+            history, self.conv1d.weight, self.conv1d.bias, groups=config.conv_dim,
+        )
+        convolved = nn.functional.silu(convolved).transpose(1, 2)
+        values, write, read = convolved.split(
+            [config.inner_size, config.n_groups * config.ssm_state_size,
+             config.n_groups * config.ssm_state_size], dim=-1,
+        )
+        output, memory = self.ssm_scan(
+            values.reshape(batch_size, seq_len, config.mamba_num_heads, config.mamba_head_dim),
+            write.reshape(batch_size, seq_len, config.n_groups, config.ssm_state_size),
+            read.reshape(batch_size, seq_len, config.n_groups, config.ssm_state_size),
+            raw_dt, None if state is None else state.ssm,
+        )
+        conv_state = nn.functional.pad(history, (max(0, config.conv_kernel - history.shape[-1]), 0))
+        conv_state = conv_state[..., -config.conv_kernel:].contiguous()
+        return self.out_proj(self.norm(output.flatten(2), gate)), MambaState(conv_state, memory)
 
     def step(self, hidden_states: Tensor, state: MambaState) -> tuple[Tensor, MambaState]:
-        """[batch, 1, hidden] -> output and updated recurrent state."""
-        raise NotImplementedError("Exercise 07: cached decoding")
+        if hidden_states.shape[1] != 1:
+            raise ValueError("step expects exactly one token")
+        return self.forward_cached(hidden_states, state)

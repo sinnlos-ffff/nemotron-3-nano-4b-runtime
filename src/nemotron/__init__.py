@@ -1,1 +1,1 @@
-"""Our own PyTorch model, built one exercise at a time."""
+"""PyTorch implementation of Nemotron 3 Nano 4B."""
